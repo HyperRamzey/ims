@@ -263,7 +263,8 @@ internal object SipUpdateSdpAnswerBuilder {
             "a=sendrecv",
         )
 
-        return answerSdpLines.joinToString("\r\n").toByteArray(Charsets.US_ASCII)
+        // SDP must end with CRLF after the final field (RFC 8866).
+        return (answerSdpLines.joinToString("\r\n") + "\r\n").toByteArray(Charsets.US_ASCII)
     }
 }
 

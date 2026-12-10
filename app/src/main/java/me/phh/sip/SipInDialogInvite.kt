@@ -340,7 +340,8 @@ internal object SipInDialogInvite {
             "a=fmtp:$dtmfTrack 0-15",
         )
         answerDirection?.let { answerSdpLines += "a=$it" }
-        return answerSdpLines.joinToString("\r\n").toByteArray(Charsets.US_ASCII)
+        // SDP must end with CRLF after the final field (RFC 8866).
+        return (answerSdpLines.joinToString("\r\n") + "\r\n").toByteArray(Charsets.US_ASCII)
     }
 
     fun sessionTimerHeaders(

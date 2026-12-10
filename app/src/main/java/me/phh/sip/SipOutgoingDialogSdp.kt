@@ -206,7 +206,9 @@ internal object SipOutgoingDialogSdp {
                 }
             }
 
-        return localUpdateSdpLines.joinToString("\r\n").toByteArray(Charsets.US_ASCII)
+        // SDP must end with CRLF after the final field (RFC 8866). Without it the
+        // Huawei IMS core rejected the precondition UPDATE with 400 "SDP is illegal".
+        return (localUpdateSdpLines.joinToString("\r\n") + "\r\n").toByteArray(Charsets.US_ASCII)
     }
 
 

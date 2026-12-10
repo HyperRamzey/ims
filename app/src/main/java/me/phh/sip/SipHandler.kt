@@ -6283,6 +6283,7 @@ fun onWfcDisabled(reason: String) {
                 updateHeaders = updateHeaders,
                 newSdp = newSdp,
             )
+            Rlog.i(TAG, "Outgoing precondition UPDATE shape: ${SipCarrierDiagnostics.requestShape(msg2)}")
             Rlog.d(TAG, SipOutgoingDialogSdp.sendingPreconditionUpdateLog(msg2))
             if (!writeSipBytesWithFlush(
                     socket.gWriter(),
