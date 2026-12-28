@@ -95,39 +95,24 @@ internal object ImsNetworkState {
         mcc: String,
         preferredPcscf: InetAddress? = null,
         ipVersionPolicy: SipIpVersionPolicy = SipIpVersionPolicy.ANY,
+        network: Network? = null,
+        isimPcscfsProvider: () -> List<String> = ::emptyList,
     ): ImsNetworkEndpointResolution {
         val pcscfs = getPcscfServers(lp, ipVersionPolicy)
         val pcscf = preferredPcscf ?: if (pcscfs.isNotEmpty()) {
             pcscfs[0]
         } else {
-            // RIL did not provide P-CSCF via LinkProperties. Try standard
-            // 3GPP DNS discovery (TS 23.003 §13.2): resolve the well-known
-            // IMS domain for this PLMN.
-            val dnsFallback = try {
-                InetAddress.getAllByName(
-                    "ims.mnc${mnc}.mcc${mcc}.pub.3gppnetwork.org",
-                ).firstOrNull(ipVersionPolicy::accepts)
-            } catch (t: Throwable) {
-                null
-            } ?: try {
-                InetAddress.getAllByName(
-                    "ims.mnc${mnc}.mcc${mcc}.3gppnetwork.org",
-                ).firstOrNull(ipVersionPolicy::accepts)
-            } catch (t: Throwable) {
-                null
-            } ?: android.os.SystemProperties
-                .get("persist.ims.pcscf_fallback", "")
-                .takeIf { it.isNotEmpty() }
-                ?.let {
-                    try {
-                        InetAddress.getByName(it)
-                    } catch (t: Throwable) {
-                        null
-                    }
-                }
+            // RIL did not provide P-CSCF via LinkProperties.
+            val dnsFallback = discoverPcscf(
+                tag = tag,
+                network = network,
+                mnc = mnc,
+                mcc = mcc,
+                isimPcscfs = isimPcscfsProvider(),
+                ipVersionPolicy = ipVersionPolicy,
+            )
 
             if (dnsFallback != null) {
-                Rlog.w(tag, "No P-CSCF from RIL, using fallback: $dnsFallback")
                 dnsFallback
             } else {
                 Rlog.w(tag, "No P-CSCF and all fallbacks failed, waiting for onLinkPropertiesChanged")
@@ -143,6 +128,106 @@ internal object ImsNetworkState {
 
         return ImsNetworkEndpointResolution.Success(pcscf, localAddr)
     }
+
+    /**
+     * P-CSCF discovery for when the RIL put none in LinkProperties. Older Samsung RILs
+     * (Exynos7885 with a Shannon 327 modem, for one) never fill the data call's P-CSCF
+     * list and pass it only to Samsung's own IMS daemon, so we have to find it ourselves:
+     *  1. the ISIM's EF P-CSCF records (3GPP TS 31.103 4.2.8), where carriers can provision it
+     *  2. the 3GPP IMS domain (TS 23.003 13.2) looked up on the IMS network itself, since its
+     *     DNS servers are often only reachable over the IMS APN
+     *  3. the same names on the default network, as before
+     *  4. persist.ims.pcscf_fallback
+     */
+    fun discoverPcscf(
+        tag: String,
+        network: Network?,
+        mnc: String,
+        mcc: String,
+        isimPcscfs: List<String>,
+        ipVersionPolicy: SipIpVersionPolicy,
+    ): InetAddress? {
+        for (raw in isimPcscfs) {
+            val host = isimPcscfHost(raw) ?: continue
+            val addr = resolveHost(network, host, ipVersionPolicy, allowFamilyFallback = false)
+            if (addr != null) {
+                Rlog.w(tag, "No P-CSCF from RIL, using the ISIM's $host: $addr")
+                return addr
+            }
+            Rlog.w(tag, "ISIM P-CSCF $host did not resolve")
+        }
+        if (mnc.isNotEmpty() && mcc.isNotEmpty()) {
+            val names = listOf(
+                "ims.mnc$mnc.mcc$mcc.pub.3gppnetwork.org",
+                "ims.mnc$mnc.mcc$mcc.3gppnetwork.org",
+            )
+            if (network != null) {
+                for (name in names) {
+                    val addr = lookup(network, name, ipVersionPolicy, allowFamilyFallback = false) ?: continue
+                    Rlog.w(tag, "No P-CSCF from RIL, $name on the IMS network: $addr")
+                    return addr
+                }
+            }
+            for (name in names) {
+                val addr = lookup(null, name, ipVersionPolicy, allowFamilyFallback = false) ?: continue
+                Rlog.w(tag, "No P-CSCF from RIL, $name on the default network: $addr")
+                return addr
+            }
+        }
+        val prop = android.os.SystemProperties.get("persist.ims.pcscf_fallback", "")
+        if (prop.isNotEmpty()) {
+            val addr = resolveHost(network, prop, ipVersionPolicy, allowFamilyFallback = true)
+            if (addr != null) {
+                Rlog.w(tag, "No P-CSCF from RIL, using persist.ims.pcscf_fallback: $addr")
+                return addr
+            }
+        }
+        return null
+    }
+
+    /**
+     * An ISIM P-CSCF record is "<address type><address>" (00 FQDN, 01 IPv4, 02 IPv6) and
+     * reaches us as text, so only textual addresses are usable; anything else is skipped.
+     * Raw 4-byte binary IPv4 (type 01) or 16-byte binary IPv6 (type 02) records whose octets
+     * happen to be printable ASCII are rejected by requiring '.' / ':' respectively.
+     */
+    fun isimPcscfHost(raw: String?): String? {
+        if (raw.isNullOrEmpty()) return null
+        val type = raw[0].code
+        val body = if (type in 0..2) raw.substring(1) else raw
+        val host = body.trim()
+        if (host.isEmpty() || !host.all { c -> c.code in 0x21..0x7e }) return null
+        if (type == 1 && !host.contains('.')) return null
+        if (type == 2 && !host.contains(':')) return null
+        return host
+    }
+
+    private fun resolveHost(
+        network: Network?,
+        host: String,
+        ipVersionPolicy: SipIpVersionPolicy,
+        allowFamilyFallback: Boolean,
+    ): InetAddress? =
+        if (network != null) {
+            lookup(network, host, ipVersionPolicy, allowFamilyFallback)
+                ?: lookup(null, host, ipVersionPolicy, allowFamilyFallback)
+        } else {
+            lookup(null, host, ipVersionPolicy, allowFamilyFallback)
+        }
+
+    private fun lookup(
+        network: Network?,
+        host: String,
+        ipVersionPolicy: SipIpVersionPolicy,
+        allowFamilyFallback: Boolean,
+    ): InetAddress? =
+        try {
+            val all = if (network != null) network.getAllByName(host) else InetAddress.getAllByName(host)
+            all.firstOrNull(ipVersionPolicy::accepts)
+                ?: if (allowFamilyFallback) all.firstOrNull() else null
+        } catch (t: Throwable) {
+            null
+        }
 
     fun ratName(rat: Int): String =
         when (rat) {
