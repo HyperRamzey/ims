@@ -158,8 +158,8 @@ internal object ImsNetworkState {
         }
         if (mnc.isNotEmpty() && mcc.isNotEmpty()) {
             val names = listOf(
-                "ims.mnc$mnc.mcc$mcc.pub.3gppnetwork.org",
                 "ims.mnc$mnc.mcc$mcc.3gppnetwork.org",
+                "ims.mnc$mnc.mcc$mcc.pub.3gppnetwork.org",
             )
             if (network != null) {
                 for (name in names) {
@@ -222,7 +222,8 @@ internal object ImsNetworkState {
         allowFamilyFallback: Boolean,
     ): InetAddress? =
         try {
-            val all = if (network != null) network.getAllByName(host) else InetAddress.getAllByName(host)
+            val all = (if (network != null) network.getAllByName(host) else InetAddress.getAllByName(host))
+                .sortedBy { if (it is Inet6Address) 0 else 1 }
             all.firstOrNull(ipVersionPolicy::accepts)
                 ?: if (allowFamilyFallback) all.firstOrNull() else null
         } catch (t: Throwable) {

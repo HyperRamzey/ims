@@ -4,16 +4,27 @@ package me.phh.sip
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
+data class SipDecodedPlayoutFrame(
+    val seq: Int,
+    val timestamp: Long,
+    val marker: Boolean,
+    val isSid: Boolean,
+    val isNoData: Boolean,
+    val pcm: ByteArray,
+)
+
 data class SipDownlinkPcmPlayoutBuffers(
     val frameBytes: Int,
     val silenceFrame: ByteArray,
-    val pcmQueue: ArrayBlockingQueue<ByteArray>,
+    val pcmQueue: ArrayBlockingQueue<SipDecodedPlayoutFrame>,
     val running: AtomicBoolean,
 ) {
     companion object {
+        const val DEFAULT_PCM_QUEUE_CAPACITY = 32
+
         fun create(
             audioCodec: NegotiatedAudioCodec,
-            queueCapacity: Int = 8,
+            queueCapacity: Int = DEFAULT_PCM_QUEUE_CAPACITY,
             minimumFrameBytes: Int = 320,
         ): SipDownlinkPcmPlayoutBuffers {
             val frameBytes = ((audioCodec.sampleRate / 50) * audioCodec.channelCount * 2)

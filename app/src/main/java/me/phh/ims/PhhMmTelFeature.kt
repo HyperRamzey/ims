@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.telephony.CallQuality
 import android.telephony.Rlog
 import android.telephony.ServiceState
 import android.telephony.SubscriptionManager
@@ -236,9 +237,9 @@ class PhhMmTelFeature(
     val imsSms = PhhImsSms(slotId)
     lateinit var sipHandler: SipHandler
     private var sipHandlerSubId = SubscriptionManager.INVALID_SUBSCRIPTION_ID
-    private var outgoingCallListener: ImsCallSessionListener? = null
-    private var outgoingCallActive = false
-    private var outgoingCallSipCallId: String? = null
+    @Volatile private var outgoingCallListener: ImsCallSessionListener? = null
+    @Volatile private var outgoingCallActive = false
+    @Volatile private var outgoingCallSipCallId: String? = null
     private var outgoingCallProgressReported = false
     private var outgoingCallSessionStateReporter: ((Int) -> Unit)? = null
     private var outgoingCallAutoResumeReporter: ((Map<String, String>) -> Unit)? = null
@@ -1368,6 +1369,29 @@ sipHandler.imsFailureCallback = {
                 }
             } else {
                 Rlog.w(TAG, "No IMS listener for remote hold state callId=$callId extras=$extras held=$held")
+            }
+        }
+
+        sipHandler.onCallQualityUpdated = { callId: String, callQuality: CallQuality ->
+            val listener = when {
+                callId.isNotBlank() && outgoingCallActive && callId == outgoingCallSipCallId ->
+                    outgoingCallListener
+                callId.isNotBlank() ->
+                    peekIncomingCallSession(callId)?.first
+                        ?: if (outgoingCallActive && outgoingCallSipCallId == null) {
+                            outgoingCallListener
+                        } else {
+                            null
+                        }
+                outgoingCallActive -> outgoingCallListener
+                else -> synchronized(incomingCallListenersLock) { lastIncomingCallListener }
+            }
+            if (listener != null) {
+                try {
+                    listener.callQualityChanged(callQuality)
+                } catch (t: Throwable) {
+                    Rlog.w(TAG, "Reporting CallQuality failed for callId=$callId", t)
+                }
             }
         }
 

@@ -19,6 +19,7 @@ object SipUplinkAudioCleanup {
         generation: Int,
         totalPacketsSent: Int,
         previousAudioMode: Int,
+        hasPreservedHeldCall: () -> Boolean = { false },
     ) {
         Rlog.d(
             logTag,
@@ -48,16 +49,18 @@ object SipUplinkAudioCleanup {
         }
         val stopped = callStopped.get()
         val genMismatch = callGeneration.get() != generation
+        val hasHeldCall = hasPreservedHeldCall()
         Rlog.d(
             logTag,
             "Encode thread cleanup complete before audio mode restore: " +
-                "callStopped=$stopped genMismatch=$genMismatch"
+                "callStopped=$stopped genMismatch=$genMismatch hasHeldCall=$hasHeldCall"
         )
-        if (genMismatch) {
+        if (genMismatch || hasHeldCall) {
             Rlog.i(
                 logTag,
-                "Skipping audio mode restore from stale encode media generation: " +
-                    "callStopped=$stopped genMismatch=$genMismatch totalPacketsSent=$totalPacketsSent",
+                "Skipping audio mode restore from encode thread cleanup: " +
+                    "callStopped=$stopped genMismatch=$genMismatch " +
+                    "hasHeldCall=$hasHeldCall totalPacketsSent=$totalPacketsSent",
             )
         } else {
             SipAudioModeRestorer.restoreAfterImsCall(

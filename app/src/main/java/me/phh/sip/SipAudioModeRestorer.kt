@@ -19,6 +19,15 @@ object SipAudioModeRestorer {
             return
         }
 
+        // Clear Samsung Audio HAL VoipWIFI flag (g_call_state=16 -> VoipWIFI=0)
+        // unconditionally before restoring MODE_NORMAL so the HAL never retains
+        // wificall routing even if Telecom already restored MODE_NORMAL.
+        try {
+            audioManager.setParameters("g_call_state=16")
+        } catch (t: Throwable) {
+            Rlog.d(logTag, "Clearing g_call_state=16 failed during IMS audio restore: $reason", t)
+        }
+
         val currentMode = audioManager.mode
         val wantedMode = when (previousMode ?: currentMode) {
             AudioManager.MODE_IN_CALL,

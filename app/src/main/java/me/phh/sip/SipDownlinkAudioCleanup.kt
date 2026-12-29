@@ -62,6 +62,9 @@ internal object SipDownlinkAudioCleanup {
         playoutBuffers: SipDownlinkPcmPlayoutBuffers?,
         playoutThread: Thread?,
         previousAudioMode: Int,
+        callGeneration: AtomicInteger? = null,
+        generation: Int = 0,
+        hasPreservedHeldCall: () -> Boolean = { false },
     ) {
         val decoderStopped = decoderWorker?.stop() ?: true
         playoutBuffers?.running?.set(false)
@@ -94,12 +97,22 @@ internal object SipDownlinkAudioCleanup {
             }
         }
 
-        SipAudioModeRestorer.restoreAfterImsCall(
-            logTag = logTag,
-            context = context,
-            reason = "downlink startup failure",
-            previousMode = previousAudioMode,
-        )
+        val genMismatch = callGeneration != null && callGeneration.get() != generation
+        val hasHeldCall = hasPreservedHeldCall()
+        if (genMismatch || hasHeldCall) {
+            Rlog.i(
+                logTag,
+                "Skipping audio mode restore on downlink startup failure: " +
+                    "genMismatch=$genMismatch hasHeldCall=$hasHeldCall",
+            )
+        } else {
+            SipAudioModeRestorer.restoreAfterImsCall(
+                logTag = logTag,
+                context = context,
+                reason = "downlink startup failure",
+                previousMode = previousAudioMode,
+            )
+        }
     }
 
     fun cleanup(
@@ -115,6 +128,7 @@ internal object SipDownlinkAudioCleanup {
         generation: Int,
         receivedCount: Int,
         previousAudioMode: Int,
+        hasPreservedHeldCall: () -> Boolean = { false },
     ) {
         val decoderStopped = decoderWorker.stop()
 
@@ -150,11 +164,13 @@ internal object SipDownlinkAudioCleanup {
         }
         val stopped = callStopped.get()
         val genMismatch = callGeneration.get() != generation
-        if (genMismatch) {
+        val hasHeldCall = hasPreservedHeldCall()
+        if (genMismatch || hasHeldCall) {
             Rlog.i(
                 logTag,
-                "Skipping audio mode restore from stale decode media generation: " +
-                    "callStopped=$stopped genMismatch=$genMismatch received=$receivedCount",
+                "Skipping audio mode restore from decode thread cleanup: " +
+                    "callStopped=$stopped genMismatch=$genMismatch " +
+                    "hasHeldCall=$hasHeldCall received=$receivedCount",
             )
         } else {
             SipAudioModeRestorer.restoreAfterImsCall(

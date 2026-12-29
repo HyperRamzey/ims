@@ -5,9 +5,13 @@ internal data class SipAmrStorageFrame(
     val ft: Int,
     val q: Int,
     val codecFrame: ByteArray,
+    val isSid: Boolean = false,
+    val isNoData: Boolean = false,
 )
 
 internal object SipAmrRtpPayload {
+    private const val MAX_TOC_ENTRIES = 16
+
     private val amrNbSpeechBitsByFt = intArrayOf(
         95,  // 4.75
         103, // 5.15
@@ -40,25 +44,14 @@ internal object SipAmrRtpPayload {
             else -> null
         }
 
-    private fun rtpPayloadOffset(packet: ByteArray, packetLength: Int): Int? {
-        if (packetLength < 12) return null
-
-        val csrcCount = packet[0].toInt() and 0x0f
-        var offset = 12 + csrcCount * 4
-        if (packetLength < offset) return null
-
-        val hasExtension = (packet[0].toInt() and 0x10) != 0
-        if (hasExtension) {
-            if (packetLength < offset + 4) return null
-            val extensionLengthWords =
-                ((packet[offset + 2].toInt() and 0xff) shl 8) or
-                    (packet[offset + 3].toInt() and 0xff)
-            offset += 4 + extensionLengthWords * 4
-            if (packetLength < offset) return null
+    fun isSidFrameType(audioCodec: NegotiatedAudioCodec, ft: Int): Boolean =
+        when (audioCodec.sdpCodecName) {
+            "AMR-WB" -> ft == 9
+            "AMR" -> ft == 8
+            else -> false
         }
 
-        return offset
-    }
+    fun isNoDataFrameType(ft: Int): Boolean = ft == 14 || ft == 15
 
     private class BitReader(
         private val data: ByteArray,
@@ -117,11 +110,6 @@ internal object SipAmrRtpPayload {
         timestamp: Int,
         marker: Boolean = false,
     ): ByteArray {
-        // Preserve the current AMR-NB behavior exactly:
-        //   CMR=7 (12.2 kbps), F=0, FT=15 (No Data), Q=1.
-        //
-        // AMR-WB is not selected yet. When it is enabled, this helper is the
-        // single place to adjust codec-mode request/no-data framing if needed.
         val noDataPayload = when (audioCodec.sdpCodecName) {
             // Preserve current AMR-NB behavior: CMR=7 requests 12.2 kbit/s.
             "AMR" -> byteArrayOf(0x77.toByte(), 0xc0.toByte())
@@ -184,45 +172,196 @@ internal object SipAmrRtpPayload {
         ) + payload
     }
 
+    /**
+     * Unpacks one or more RFC 4867 AMR / AMR-WB frames from an RTP packet,
+     * supporting both bandwidth-efficient (§4.3) and octet-aligned (§4.4)
+     * modes, multi-frame bundling (F=1), SID frames, and explicit NO_DATA /
+     * SPEECH_LOST (FT=15 / FT=14) entries.
+     */
+    fun framesFromRtp(
+        audioCodec: NegotiatedAudioCodec,
+        packet: ByteArray,
+        packetLength: Int,
+        octetAligned: Boolean = audioCodec.octetAligned,
+        rtpHeader: SipRtpPacketHeader? = null,
+    ): List<SipAmrStorageFrame> {
+        val header = rtpHeader ?: SipRtpPacketParser.parse(packet, packetLength)
+            ?: return emptyList()
+        if (header.payloadLength <= 0) return emptyList()
+
+        return if (octetAligned) {
+            framesFromOctetAlignedPayload(
+                audioCodec = audioCodec,
+                packet = packet,
+                payloadOffset = header.payloadOffset,
+                payloadEnd = header.payloadOffset + header.payloadLength,
+            )
+        } else {
+            framesFromBandwidthEfficientPayload(
+                audioCodec = audioCodec,
+                packet = packet,
+                payloadOffset = header.payloadOffset,
+                payloadEnd = header.payloadOffset + header.payloadLength,
+            )
+        }
+    }
+
+    private fun framesFromBandwidthEfficientPayload(
+        audioCodec: NegotiatedAudioCodec,
+        packet: ByteArray,
+        payloadOffset: Int,
+        payloadEnd: Int,
+    ): List<SipAmrStorageFrame> {
+        val reader = BitReader(packet, payloadOffset * 8, payloadEnd * 8)
+
+        // RFC 4867 §4.3 bandwidth-efficient:
+        //   CMR(4), followed by one or more ToC entries [F(1), FT(4), Q(1)],
+        //   followed immediately by the concatenated speech/SID bits for each ToC.
+        reader.readBits(4) ?: return emptyList() // CMR
+
+        val tocFt = IntArray(MAX_TOC_ENTRIES)
+        val tocQ = IntArray(MAX_TOC_ENTRIES)
+        var tocCount = 0
+        while (true) {
+            if (tocCount >= MAX_TOC_ENTRIES) return emptyList()
+            val follow = reader.readBit() ?: return emptyList()
+            val ft = reader.readBits(4) ?: return emptyList()
+            val q = reader.readBit() ?: return emptyList()
+            tocFt[tocCount] = ft
+            tocQ[tocCount] = q
+            tocCount++
+            if (follow == 0) break
+        }
+
+        val frames = ArrayList<SipAmrStorageFrame>(tocCount)
+        for (idx in 0 until tocCount) {
+            val ft = tocFt[idx]
+            val q = tocQ[idx]
+            val storageHeader = (((ft and 0x0f) shl 3) or ((q and 0x01) shl 2)).toByte()
+
+            if (isNoDataFrameType(ft)) {
+                frames.add(
+                    SipAmrStorageFrame(
+                        ft = ft,
+                        q = q,
+                        codecFrame = byteArrayOf(storageHeader),
+                        isSid = false,
+                        isNoData = true,
+                    ),
+                )
+                continue
+            }
+
+            val speechBits = speechBitsForFt(audioCodec, ft) ?: break
+            val frameSize = 1 + ((speechBits + 7) / 8)
+            val storage = ByteArray(frameSize)
+            storage[0] = storageHeader
+
+            var truncated = false
+            for (bitIdx in 0 until speechBits) {
+                val speechBit = reader.readBit()
+                if (speechBit == null) {
+                    truncated = true
+                    break
+                }
+                if (speechBit == 0) continue
+                val byteIndex = 1 + bitIdx / 8
+                val shift = 7 - (bitIdx % 8)
+                storage[byteIndex] = (storage[byteIndex].toInt() or (1 shl shift)).toByte()
+            }
+            if (truncated) break
+
+            frames.add(
+                SipAmrStorageFrame(
+                    ft = ft,
+                    q = q,
+                    codecFrame = storage,
+                    isSid = isSidFrameType(audioCodec, ft),
+                    isNoData = false,
+                ),
+            )
+        }
+        return frames
+    }
+
+    private fun framesFromOctetAlignedPayload(
+        audioCodec: NegotiatedAudioCodec,
+        packet: ByteArray,
+        payloadOffset: Int,
+        payloadEnd: Int,
+    ): List<SipAmrStorageFrame> {
+        // RFC 4867 §4.4 octet-aligned:
+        //   1 byte CMR [CMR(4), 0000], followed by 1-byte ToC entries
+        //   [F(1), FT(4), Q(1), 00], followed by octet-aligned frame payloads.
+        var pos = payloadOffset
+        if (pos >= payloadEnd) return emptyList()
+        pos++ // CMR octet
+
+        val tocFt = IntArray(MAX_TOC_ENTRIES)
+        val tocQ = IntArray(MAX_TOC_ENTRIES)
+        var tocCount = 0
+        while (true) {
+            if (pos >= payloadEnd || tocCount >= MAX_TOC_ENTRIES) return emptyList()
+            val toc = packet[pos++].toInt() and 0xff
+            val follow = (toc ushr 7) and 0x01
+            val ft = (toc ushr 3) and 0x0f
+            val q = (toc ushr 2) and 0x01
+            tocFt[tocCount] = ft
+            tocQ[tocCount] = q
+            tocCount++
+            if (follow == 0) break
+        }
+
+        val frames = ArrayList<SipAmrStorageFrame>(tocCount)
+        for (idx in 0 until tocCount) {
+            val ft = tocFt[idx]
+            val q = tocQ[idx]
+            val storageHeader = (((ft and 0x0f) shl 3) or ((q and 0x01) shl 2)).toByte()
+
+            if (isNoDataFrameType(ft)) {
+                frames.add(
+                    SipAmrStorageFrame(
+                        ft = ft,
+                        q = q,
+                        codecFrame = byteArrayOf(storageHeader),
+                        isSid = false,
+                        isNoData = true,
+                    ),
+                )
+                continue
+            }
+
+            val speechBits = speechBitsForFt(audioCodec, ft) ?: break
+            val speechBytes = (speechBits + 7) / 8
+            if (pos + speechBytes > payloadEnd) break
+
+            val storage = ByteArray(1 + speechBytes)
+            storage[0] = storageHeader
+            System.arraycopy(packet, pos, storage, 1, speechBytes)
+            pos += speechBytes
+
+            frames.add(
+                SipAmrStorageFrame(
+                    ft = ft,
+                    q = q,
+                    codecFrame = storage,
+                    isSid = isSidFrameType(audioCodec, ft),
+                    isNoData = false,
+                ),
+            )
+        }
+        return frames
+    }
+
     fun storageFrameFromBandwidthEfficientRtp(
         audioCodec: NegotiatedAudioCodec,
         packet: ByteArray,
         packetLength: Int,
-    ): SipAmrStorageFrame? {
-        val payloadOffset = rtpPayloadOffset(packet, packetLength) ?: return null
-        val payloadBitsStart = payloadOffset * 8
-        val payloadBitsEnd = packetLength * 8
-        val reader = BitReader(packet, payloadBitsStart, payloadBitsEnd)
-
-        // RFC 4867 bandwidth-efficient, single-channel:
-        //   CMR(4), TOC: F(1), FT(4), Q(1), speech bits...
-        reader.readBits(4) ?: return null // CMR
-        val follow = reader.readBit() ?: return null
-        if (follow != 0) {
-            // The current media path only supports one AMR frame per RTP packet.
-            return null
-        }
-
-        val ft = reader.readBits(4) ?: return null
-        val q = reader.readBit() ?: return null
-        val speechBits = speechBitsForFt(audioCodec, ft) ?: return null
-
-        val frameSize = 1 + ((speechBits + 7) / 8)
-        val storage = ByteArray(frameSize)
-        storage[0] = (((ft and 0x0f) shl 3) or ((q and 0x01) shl 2)).toByte()
-
-        for (i in 0 until speechBits) {
-            val speechBit = reader.readBit() ?: return null
-            if (speechBit == 0) continue
-            val byteIndex = 1 + i / 8
-            val bitIndex = 7 - (i % 8)
-            storage[byteIndex] = (storage[byteIndex].toInt() or (1 shl bitIndex)).toByte()
-        }
-
-        return SipAmrStorageFrame(
-            ft = ft,
-            q = q,
-            codecFrame = storage,
-        )
-    }
+    ): SipAmrStorageFrame? =
+        framesFromRtp(
+            audioCodec = audioCodec,
+            packet = packet,
+            packetLength = packetLength,
+            octetAligned = false,
+        ).firstOrNull { !it.isNoData }
 }

@@ -8,6 +8,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.SystemClock
+import android.telephony.CallQuality
 import android.telephony.Rlog
 import android.telephony.TelephonyManager
 import android.telephony.ims.stub.ImsRegistrationImplBase.REGISTRATION_TECH_IWLAN
@@ -618,6 +619,23 @@ private val smsHandler = SipSmsHandler(
         extras: Map<String, String>,
         held: Boolean,
     ) -> Unit)? = null
+    var onCallQualityUpdated: ((callId: String, callQuality: CallQuality) -> Unit)? = null
+
+    @Volatile
+    private var activeCallQualityTracker: SipCallQualityTracker? = null
+
+    private fun reportFinalCallQuality(reason: String) {
+        val tracker = activeCallQualityTracker ?: return
+        activeCallQualityTracker = null
+        try {
+            onCallQualityUpdated?.invoke(
+                tracker.callId,
+                tracker.buildCallQuality(SystemClock.elapsedRealtime()),
+            )
+        } catch (t: Throwable) {
+            Rlog.w(TAG, "Final CallQuality report failed ($reason)", t)
+        }
+    }
 
 
     private fun unregisterImsNetworkCallback(reason: String) {
@@ -656,6 +674,7 @@ private val smsHandler = SipSmsHandler(
 
     private fun stopCallRuntime(reason: String) {
         Rlog.d(TAG, "Stopping call runtime state: $reason")
+        reportFinalCallQuality(reason)
         callSetupTimers.cancelAll(reason)
         callSignalingKeepAlive.stop(reason)
         callStopped.set(true)
@@ -4295,7 +4314,7 @@ fun onWfcDisabled(reason: String) {
             nextTimestamp = { rtpTimestampSamples.getAndAdd(audioCodec.rtpTimestampStep) },
             totalPacketsSent = { rtpSequenceNumber.get() },
             sendPacket = { sequenceNumber, timestamp ->
-                sendUplinkSilencePacketForCall(
+                val sent = sendUplinkSilencePacketForCall(
                     fallbackCall = call,
                     callId = callId,
                     audioCodec = audioCodec,
@@ -4303,6 +4322,10 @@ fun onWfcDisabled(reason: String) {
                     timestamp = timestamp,
                     label = SipUplinkEncodeThreadLog.rtpPacketLabel(sequenceNumber),
                 )
+                if (sent) {
+                    activeCallQualityTracker?.onUplinkPacketTransmitted(isSpeech = false)
+                }
+                sent
             },
             cleanupOnExit = {
                 encoder.stop()
@@ -4385,7 +4408,7 @@ fun onWfcDisabled(reason: String) {
             nextTimestamp = { rtpTimestampSamples.getAndAdd(audioCodec.rtpTimestampStep) },
             sendFrame = sendFrame@{ sequenceNumber, timestamp, storageFrame, marker, frameType, frameSize, frameCount ->
                 val sendCall = currentCall ?: return@sendFrame false
-                SipUplinkMediaRtpSender.sendStorageFrame(
+                val sent = SipUplinkMediaRtpSender.sendStorageFrame(
                     logTag = TAG,
                     audioCodec = audioCodec,
                     payloadType = sendCall.amrTrack,
@@ -4400,6 +4423,13 @@ fun onWfcDisabled(reason: String) {
                     frameSize = frameSize,
                     realFrameCount = frameCount,
                 )
+                if (sent) {
+                    activeCallQualityTracker?.onUplinkPacketTransmitted(
+                        isSpeech = !SipAmrRtpPayload.isSidFrameType(audioCodec, frameType) &&
+                            !SipAmrRtpPayload.isNoDataFrameType(frameType),
+                    )
+                }
+                sent
             },
         )
         echoCancellation.stop(
@@ -4416,6 +4446,7 @@ fun onWfcDisabled(reason: String) {
             generation = generation,
             totalPacketsSent = rtpSequenceNumber.get(),
             previousAudioMode = prevAudioMode,
+            hasPreservedHeldCall = { heldForegroundCall != null },
         )
         return true
     }
@@ -4429,6 +4460,12 @@ fun onWfcDisabled(reason: String) {
         incomingMicStartDelayMs: Long,
         reason: String,
     ) {
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+            Rlog.d(TAG, "Uplink encode thread priority set to urgent audio")
+        } catch (t: Throwable) {
+            Rlog.w(TAG, "Failed to set uplink encode thread priority", t)
+        }
         rtpSequenceNumber.set(0)
         rtpTimestampSamples.set(0)
         rtpDtmfTimestampSamples.set(0)
@@ -6711,6 +6748,7 @@ fun onWfcDisabled(reason: String) {
         receivedCount: Int,
         audioCodec: NegotiatedAudioCodec,
         decoderWorker: SipDownlinkAudioDecoderWorker,
+        callQualityTracker: SipCallQualityTracker?,
     ) {
         if (receiveCall.outgoing) {
             if (callStarted.get()) {
@@ -6722,26 +6760,76 @@ fun onWfcDisabled(reason: String) {
             }
         }
 
-        // Check RTP payload type and convert AMR-NB bandwidth-efficient RTP
-        // payloads into generic AMR storage frames for MediaCodec.  The old code
-        // only decoded FT=7, which made calls silent whenever the network switched
-        // to a lower AMR mode such as FT=2.
-        val pt = SipRtpPacketParser.payloadType(dgramBuf)
-        val amrFrame = SipAmrRtpPayload.storageFrameFromBandwidthEfficientRtp(audioCodec, dgramBuf, dgram.length)
-        val ftForLog = amrFrame?.ft ?: 15
+        val arrivalElapsedMs = SystemClock.elapsedRealtime()
+        val rtpHeader = SipRtpPacketParser.parse(dgramBuf, dgram.length)
+        if (rtpHeader == null) {
+            if (receivedCount <= 10 || receivedCount % 50 == 0) {
+                Rlog.w(TAG, "Ignoring malformed RTP packet #$receivedCount length=${dgram.length}")
+            }
+            return
+        }
+
+        // AMR / AMR-WB only use dynamic RTP payload types (96..127). Dropping
+        // 0..95 rejects static codecs, RFC 3389 CN (PT 13), and muxed RTCP
+        // (RFC 5761 PT 72..76) in one check without breaking RFC 3264 §6.1
+        // asymmetric dynamic speech PTs (e.g. remote answering PT 104 while
+        // transmitting downlink speech on our offered PT 98/97, or mid-call
+        // re-INVITE/early-media dynamic PTs).
+        val pt = rtpHeader.payloadType
+        if (pt !in 96..127) return
+        val localOfferedAmrTrack = when {
+            !receiveCall.outgoing -> -1
+            audioCodec.sdpCodecName == "AMR-WB" -> SipOutgoingInviteSdp.OFFERED_AMR_WB_TRACK
+            else -> SipOutgoingInviteSdp.OFFERED_AMR_NB_TRACK
+        }
+        val localOfferedDtmfTrack = when {
+            !receiveCall.outgoing -> -1
+            audioCodec.sdpCodecName == "AMR-WB" -> SipOutgoingInviteSdp.OFFERED_DTMF_WB_TRACK
+            else -> SipOutgoingInviteSdp.OFFERED_DTMF_NB_TRACK
+        }
+        val isKnownSpeechPt =
+            pt == receiveCall.amrTrack || (receiveCall.outgoing && pt == localOfferedAmrTrack)
+        val isKnownDtmfPt = !isKnownSpeechPt &&
+            (pt == receiveCall.dtmfTrack || (receiveCall.outgoing && pt == localOfferedDtmfTrack))
+        if (isKnownDtmfPt) return
+
+        val frames = SipAmrRtpPayload.framesFromRtp(
+            audioCodec = audioCodec,
+            packet = dgramBuf,
+            packetLength = dgram.length,
+            octetAligned = audioCodec.octetAligned,
+            rtpHeader = rtpHeader,
+        )
+        val firstFrame = frames.firstOrNull()
+        val ftForLog = firstFrame?.ft ?: 15
 
         SipRtpPacketLogger.logReceivedPacket(
             logTag = TAG,
             receivedCount = receivedCount,
             packet = dgram,
-            payloadType = pt,
+            payloadType = rtpHeader.payloadType,
             frameType = ftForLog,
-            codecFrameSize = amrFrame?.codecFrame?.size ?: 0,
+            codecFrameSize = firstFrame?.codecFrame?.size ?: 0,
         )
 
-        if (amrFrame == null) return
+        if (frames.isEmpty()) return
 
-        decoderWorker.offer(amrFrame.codecFrame)
+        callQualityTracker?.onDownlinkRtpPacketReceived(
+            header = rtpHeader,
+            frames = frames,
+            arrivalElapsedMs = arrivalElapsedMs,
+        )
+
+        decoderWorker.offerPacket(
+            SipRtpEncodedPacket(
+                seq = rtpHeader.sequenceNumber,
+                ssrc = rtpHeader.ssrc,
+                timestamp = rtpHeader.timestamp,
+                marker = rtpHeader.marker,
+                arrivedAtMs = arrivalElapsedMs,
+                frames = frames,
+            ),
+        )
     }
 
 
@@ -6751,6 +6839,7 @@ fun onWfcDisabled(reason: String) {
         val decoderWorker: SipDownlinkAudioDecoderWorker,
         val playoutBuffers: SipDownlinkPcmPlayoutBuffers,
         val playoutThread: Thread,
+        val callQualityTracker: SipCallQualityTracker,
         val previousAudioMode: Int,
     )
 
@@ -6781,6 +6870,13 @@ fun onWfcDisabled(reason: String) {
                 audioCodec = audioCodec,
             )
 
+            // Enable Samsung Audio HAL VoipWIFI routing (wificall_wb / wificall_nb)
+            // before forcing MODE_IN_COMMUNICATION and starting AudioTrack.
+            try {
+                audioManager.setParameters("g_call_state=32")
+            } catch (t: Throwable) {
+                Rlog.w(TAG, "Setting g_call_state=32 failed in decode thread", t)
+            }
             if (prevDecodeAudioMode != AudioManager.MODE_IN_COMMUNICATION) {
                 Rlog.d(TAG, "Decode thread forcing MODE_IN_COMMUNICATION before AudioTrack: was=$prevDecodeAudioMode")
                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
@@ -6789,11 +6885,26 @@ fun onWfcDisabled(reason: String) {
                 audioCodec = audioCodec,
             )
             audioTrack.play()
+
+            val callId = currentCall?.callIdOrEmpty().orEmpty()
+            val nowMs = SystemClock.elapsedRealtime()
+            val qualityTracker = SipCallQualityTracker(
+                callId = callId,
+                audioCodec = audioCodec,
+                startedAtElapsedMs = nowMs,
+            )
+            if (!callStopped.get() && callGeneration.get() == generation) {
+                activeCallQualityTracker = qualityTracker
+                try {
+                    onCallQualityUpdated?.invoke(callId, qualityTracker.buildCallQuality(nowMs))
+                } catch (t: Throwable) {
+                    Rlog.w(TAG, "Initial CallQuality report failed", t)
+                }
+            }
+
             // PhhIms downlink PCM playout smoother: decouple RTP receive jitter
-            // from AudioTrack writes. IVR/transfer gateways can burst packets or
-            // send sparse SID/CN frames after DTMF; writing only when RTP arrives
-            // lets AudioTrack underrun and sounds like heavy stutter. Keep a tiny
-            // 20ms playout loop and feed silence when the decoder has no PCM ready.
+            // from AudioTrack writes, handle DTX/SID with warm comfort noise,
+            // and emit periodic CallQuality snapshots.
             downlinkPlayoutBuffers = SipDownlinkPcmPlayoutBuffers.create(audioCodec)
             downlinkPlayoutThread = SipDownlinkPcmPlayout.start(
                 logTag = TAG,
@@ -6801,6 +6912,8 @@ fun onWfcDisabled(reason: String) {
                 audioCodec = audioCodec,
                 buffers = downlinkPlayoutBuffers,
                 echoCancellation = echoCancellation,
+                callQualityTracker = qualityTracker,
+                onCallQualityReport = onCallQualityUpdated,
                 callStopped = callStopped,
                 callGeneration = callGeneration,
                 generation = generation,
@@ -6810,6 +6923,8 @@ fun onWfcDisabled(reason: String) {
                 logTag = TAG,
                 decoder = decoder,
                 pcmQueue = downlinkPlayoutBuffers.pcmQueue,
+                audioCodec = audioCodec,
+                callQualityTracker = qualityTracker,
                 callStopped = callStopped,
                 callGeneration = callGeneration,
                 generation = generation,
@@ -6821,6 +6936,7 @@ fun onWfcDisabled(reason: String) {
                 decoderWorker = decoderWorker,
                 playoutBuffers = downlinkPlayoutBuffers,
                 playoutThread = downlinkPlayoutThread,
+                callQualityTracker = qualityTracker,
                 previousAudioMode = prevDecodeAudioMode,
             )
         } catch (t: Throwable) {
@@ -6833,6 +6949,9 @@ fun onWfcDisabled(reason: String) {
                 playoutBuffers = downlinkPlayoutBuffers,
                 playoutThread = downlinkPlayoutThread,
                 previousAudioMode = prevDecodeAudioMode,
+                callGeneration = callGeneration,
+                generation = generation,
+                hasPreservedHeldCall = { heldForegroundCall != null },
             )
             throw t
         }
@@ -6842,13 +6961,15 @@ fun onWfcDisabled(reason: String) {
     private fun runDownlinkRtpReceiveLoop(
         audioCodec: NegotiatedAudioCodec,
         decoderWorker: SipDownlinkAudioDecoderWorker,
+        callQualityTracker: SipCallQualityTracker?,
         generation: Int,
     ): Int {
         var receivedCount = 0
+        val dgramBuf = ByteArray(2048)
+        val dgram = DatagramPacket(dgramBuf, dgramBuf.size)
         while (true) {
             if (callStopped.get() || callGeneration.get() != generation) break
-            val dgramBuf = ByteArray(2048)
-            val dgram = DatagramPacket(dgramBuf, dgramBuf.size)
+            dgram.setData(dgramBuf, 0, dgramBuf.size)
             val receiveCall = currentCall ?: break
             when (receiveDownlinkRtpPacket(receiveCall, dgram, generation)) {
                 true -> Unit
@@ -6864,6 +6985,7 @@ fun onWfcDisabled(reason: String) {
                 receivedCount = receivedCount,
                 audioCodec = audioCodec,
                 decoderWorker = decoderWorker,
+                callQualityTracker = callQualityTracker,
             )
         }
         return receivedCount
@@ -6884,6 +7006,7 @@ fun onWfcDisabled(reason: String) {
                 receivedCount = runDownlinkRtpReceiveLoop(
                     audioCodec = audioCodec,
                     decoderWorker = downlinkRuntime.decoderWorker,
+                    callQualityTracker = downlinkRuntime.callQualityTracker,
                     generation = gen,
                 )
             } catch (t: Throwable) {
@@ -6907,6 +7030,7 @@ fun onWfcDisabled(reason: String) {
                         generation = gen,
                         receivedCount = receivedCount,
                         previousAudioMode = runtime.previousAudioMode,
+                        hasPreservedHeldCall = { heldForegroundCall != null },
                     )
                 }
             }

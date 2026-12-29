@@ -35,13 +35,17 @@ object SipUplinkAudioCaptureStarter {
             return null
         }
 
+        val frameBytes = ((audioCodec.sampleRate / 50) * audioCodec.channelCount * 2)
+            .coerceAtLeast(320)
+        val recordBufferSize = maxOf(minBufferSize * 2, frameBytes * 4)
+
         val audioRecord = try {
             SipAudioRecordFactory.createVoiceCommunicationRecord(
-                bufferSize = minBufferSize,
+                bufferSize = recordBufferSize,
                 audioCodec = audioCodec,
             )
         } catch (t: Throwable) {
-            Rlog.e(logTag, "AudioRecord creation failed with bufferSize=$minBufferSize", t)
+            Rlog.e(logTag, "AudioRecord creation failed with bufferSize=$recordBufferSize", t)
             try {
                 encoder.stop()
             } catch (_: Throwable) {
@@ -52,7 +56,11 @@ object SipUplinkAudioCaptureStarter {
             }
             return null
         }
-        Rlog.d(logTag, "AudioRecord created with minBufferSize=$minBufferSize, state=${audioRecord.state}")
+        Rlog.d(
+            logTag,
+            "AudioRecord created with bufferSize=$recordBufferSize " +
+                "(minBufferSize=$minBufferSize, readChunk=$minBufferSize), state=${audioRecord.state}",
+        )
 
         val audioManager = SipAudioRecordRouting.pinBuiltinMic(
             logTag = logTag,

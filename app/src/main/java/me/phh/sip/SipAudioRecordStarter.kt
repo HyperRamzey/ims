@@ -14,11 +14,28 @@ object SipAudioRecordStarter {
         encoder: MediaCodec,
     ): Int? {
         val previousAudioMode = audioManager.mode
+        // Enable Samsung Audio HAL VoipWIFI routing (wificall_wb / wificall_nb
+        // + ForteMedia dual-mic DSP) before entering MODE_IN_COMMUNICATION.
+        try {
+            audioManager.setParameters("g_call_state=32")
+        } catch (t: Throwable) {
+            Rlog.w(logTag, "Setting g_call_state=32 failed during IMS uplink start", t)
+        }
         audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
         try {
             audioRecord.startRecording()
         } catch (t: Throwable) {
             Rlog.e(logTag, "AudioRecord.startRecording failed", t)
+            if (previousAudioMode != AudioManager.MODE_IN_COMMUNICATION) {
+                try {
+                    audioManager.setParameters("g_call_state=16")
+                } catch (_: Throwable) {
+                }
+            }
+            try {
+                audioManager.mode = previousAudioMode
+            } catch (_: Throwable) {
+            }
             try {
                 audioRecord.release()
             } catch (_: Throwable) {

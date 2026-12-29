@@ -13,6 +13,7 @@ data class NegotiatedAudioCodec(
     val bitRate: Int,
     val frameDurationMs: Int,
     val rtpTimestampStep: Int,
+    val octetAligned: Boolean = false,
 )
 
 internal object SipAudioCodecs {
